@@ -33,7 +33,8 @@
 import os
 import re
 import sys
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
+from io import BytesIO
 import json
 import asyncio
 import hashlib
@@ -50,6 +51,7 @@ from aiohttp import web
 from zoneinfo import ZoneInfo
 
 from game_news.cog import NewsCog
+from study_backup import BackupError, FILE_NAME, read_backup, seed_missing_file
 
 # Redirected Windows consoles can use cp949 even when the source is UTF-8.
 if sys.platform == "win32":
@@ -1338,6 +1340,8 @@ async def ping_self():
 class MyBot(commands.Bot):
     async def setup_hook(self):
         # 1) 파일 로드(가장 먼저)
+        if await seed_missing_file(self, store.path, os.getenv("STUDY_RESTORE_MESSAGE", "")):
+            print("[DATA] 기존 공부 백업을 새 저장소에 복구했습니다.")
         await store.load_once()
 
         # 2) persistent view 등록
@@ -1773,7 +1777,56 @@ async def backup_study_data(ctx: commands.Context):
         await ctx.send("백업할 데이터 파일이 아직 없습니다.")
         return
 
-    await ctx.send("📦 현재 공부 데이터 백업입니다.", file=discord.File(DATA_FILE, filename="study_data_backup.json"))
+    # Do not include other servers in the requesting guild's attachment.
+    async with store.lock:
+        gid = str(ctx.guild.id)
+        guild = store.data["guilds"].get(gid)
+        snapshot = json.dumps({"version": 2, "guilds": {gid: guild}},
+                              ensure_ascii=False, indent=2).encode("utf-8") if guild else None
+    if not snapshot:
+        await ctx.send("이 서버에 백업할 공부 데이터가 없습니다.")
+        return
+    await ctx.send("📦 이 서버의 공부 데이터 백업입니다.", file=discord.File(BytesIO(snapshot), filename=FILE_NAME))
+
+
+@bot.command(name="공부데이터복구")
+async def restore_study_data(ctx: commands.Context, url: str = "", confirm: str = ""):
+    if not ctx.guild or not is_admin_ctx(ctx):
+        return
+    gid = ctx.guild.id
+    try:
+        data = await read_backup(ctx.bot, url, only_guild=gid)
+        restored = data["guilds"][str(gid)]
+        if confirm != "확인":
+            result = (f"백업 검증 완료 · 이 서버 {len(restored['users'])}명 · 아직 복구하지 않았어요. "
+                      "빈 서버에 복구하려면 같은 명령 끝에 확인을 붙여 주세요.")
+        else:
+            async with panel_lock(gid):
+                async with store.lock:
+                    if not is_admin_ctx(ctx):
+                        return
+                    current = store.data["guilds"].get(str(gid))
+                    empty = ensure_guild({"guilds": {}}, gid)
+                    if current and any(value != empty.get(k) for k, value in current.items()
+                                       if k not in ("week_start", "dashboard_hash")):
+                        raise BackupError("이미 공부 기록이나 채널 설정이 있어 복구를 중지했어요.")
+                    target = restored["panel"].get("channel_id")
+                    if target and news_protection(gid, target)[0]:
+                        raise BackupError("백업의 현황판과 뉴스 채널이 겹쳐 복구를 중지했어요.")
+                    store.data["guilds"][str(gid)] = restored
+                    try:
+                        store.save_now_locked()
+                    except Exception:
+                        if current is not None:
+                            store.data["guilds"][str(gid)] = current
+                        else:
+                            del store.data["guilds"][str(gid)]
+                        raise BackupError("파일 저장 실패 · 복구를 취소했어요.") from None
+            result = f"공부 데이터 복구 완료 · 이 서버 {len(restored['users'])}명"
+    except BackupError as exc:
+        result = str(exc)
+    with suppress(discord.HTTPException):
+        await ctx.author.send(result, allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.command(name="공부데이터초기화")

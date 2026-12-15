@@ -40,11 +40,15 @@ class Delivery:
 
 
 class NewsStore:
-    def __init__(self, path: Path, *, read_only=False):
-        if not path.is_absolute() or path.suffix.lower() not in (".sqlite", ".sqlite3", ".db"):
+    def __init__(self, path: Path | None, *, read_only=False, archive_cache=False):
+        if archive_cache and path is None and not read_only:
+            # Only the private archive adapter uses this disposable working copy.
+            self.db = sqlite3.connect(":memory:")
+        elif path is None or not path.is_absolute() or path.suffix.lower() not in (".sqlite", ".sqlite3", ".db"):
             raise ValueError("뉴스 전용 SQLite 파일 필요")
-        self.db = (sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
-                   if read_only else sqlite3.connect(path, timeout=0))
+        else:
+            self.db = (sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
+                       if read_only else sqlite3.connect(path, timeout=0))
         self.db.row_factory = sqlite3.Row
         self.legacy = False
         try:

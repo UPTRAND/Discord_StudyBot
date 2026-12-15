@@ -13,6 +13,7 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 
+from . import archive
 from .issue import Hold, key_for, require, valid_host
 from .notion import Inbox, OPTIONAL, SCHEMA
 from .presentation import Publication, compose
@@ -60,10 +61,23 @@ class NewsCog(commands.Cog):
         self.poll_error = ""
         self.channel_locks = defaultdict(asyncio.Lock)
         self.panel_for = panel_for
+        self.archive_target = ""
+        self.archive = None
+        self.archive_lock = asyncio.Lock()
+        self.checked_startup = False
 
     def protection(self, guild_id, channel_id):
         """Study commands can consult an existing ledger even while publishing is disabled."""
         try:
+            if self.archive_target:
+                if not self.archive:
+                    # A not-yet-created journal must not lock the entire existing study bot.
+                    channel = self.bot.get_channel(channel_id)
+                    if self.archive_target in (str(channel_id), getattr(channel, "name", None)):
+                        return True, set()
+                    return False, set()
+                if self.archive.channel_id == channel_id:
+                    return True, set()
             if self.service:
                 return protection(self.service.store.db, guild_id, channel_id)
             if not self.env.get("NEWS_STORE"):
@@ -106,6 +120,12 @@ class NewsCog(commands.Cog):
                     return
             else:
                 self.problem = "단일 인스턴스 및 뉴스 영속 저장소 확인 필요"
+                target = self.env.get("NEWS_ARCHIVE_CHANNEL", "").strip()
+                if target and not self.env.get("NEWS_STORE"):
+                    if self.env.get("NEWS_STORE_CONFIRMED", "").lower() == "true":
+                        self.archive_target = target
+                        self.problem = "비공개 뉴스 보관함 연결 대기"
+                    return
             if self.env.get("NEWS_STORE_CONFIRMED", "").lower() != "true" or not path.is_absolute():
                 return
             store = NewsStore(path.resolve(), read_only=dry)
@@ -115,6 +135,72 @@ class NewsCog(commands.Cog):
         except Exception:
             # Leave the study bot running. Never print a token, store path or raw response.
             return
+
+    async def checkpoint(self):
+        try:
+            require(self.archive and self.live(), archive.FAILED)
+            await self.archive.flush()
+        except Exception:
+            self.problem = archive.FAILED
+            raise Hold(self.problem) from None
+
+    async def open_archive(self, ctx=None):
+        async with self.archive_lock:
+            candidate = None
+            try:
+                require(self.archive_target and self.enabled()
+                        and self.env.get("NEWS_DRY_RUN", "").lower() == "false"
+                        and self.env.get("NEWS_STORE_CONFIRMED", "").lower() == "true",
+                        "비공개 보관함 모드가 꺼져 있습니다.")
+                channel = archive.resolve(self.bot, self.archive_target)
+                require(self.panel_for(channel.guild.id) != channel.id, CONFLICT)
+                if ctx is not None:
+                    require(self.authorized(ctx) and ctx.channel.id == channel.id
+                            and ctx.guild.id == channel.guild.id and ctx.author.guild_permissions.administrator,
+                            archive.PRIVATE)
+                if self.service:
+                    return
+                candidate = archive.Archive(self.bot, self.archive_target, channel)
+                await candidate.open(create=ctx is not None)
+                sub = candidate.store.subscription(channel.guild.id)
+                require(not sub or sub.channel_id != channel.id, CONFLICT)
+                self.archive = candidate
+                self.service = NewsService(self.bot, candidate.store, self.inbox, self.now,
+                                           self.live, self.panel_for, checkpoint=self.checkpoint)
+                self.problem = ""
+                if not self.poll.is_running():
+                    self.poll.start()
+            except Exception as exc:
+                if candidate and candidate is not self.archive:
+                    candidate.store.close()
+                if self.archive_target and not self.service:
+                    self.problem = str(exc) if isinstance(exc, Hold) else archive.FAILED
+                raise Hold(str(exc) if isinstance(exc, Hold) else archive.FAILED) from None
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if self.archive_target and not self.service:
+            with suppress(Hold):
+                await self.open_archive()
+        if self.enabled() and not self.checked_startup and self.env.get("NEWS_STARTUP_CHECK") == "true":
+            self.checked_startup = True
+            await self.startup_check()
+
+    async def startup_check(self):
+        """One diagnostic read per process. Neither issue content nor credentials belong in logs."""
+        ledger = "ready" if self.live() else "waiting" if self.archive_target else "off"
+        status = "unconfigured"
+        if self.inbox:
+            try:
+                fields = await self.inbox.schema()
+                required = schema_report(fields, SCHEMA) == "정상"
+                extras = schema_report(fields, OPTIONAL) == "정상"
+                issue = await self.inbox.read(self.now().date())
+                state = "missing" if not issue else "held" if issue.hold_reason else "validated"
+                status = f"connected required={required} optional={extras} issue={state}"
+            except Exception:
+                status = "access-or-format-error" if self.inbox.blocked else "check-failed"
+        print(f"[NEWS] notion={status} ledger={ledger}", flush=True)
 
     async def cog_unload(self):
         self.problem = "뉴스 중지"
@@ -134,6 +220,8 @@ class NewsCog(commands.Cog):
             return
         try:
             await self.service.tick()
+            if self.archive and self.live():
+                await self.checkpoint()
             self.poll_error = ""
         except Exception:
             self.poll_error = "뉴스 처리 오류 · 발송 보류"
@@ -144,6 +232,7 @@ class NewsCog(commands.Cog):
 
     def authorized(self, ctx):
         return (self.enabled() and ctx.guild and self.is_admin(ctx)
+                and (not self.archive or self.archive.guild_id == ctx.guild.id)
                 and ctx.author.guild.id == ctx.guild.id == ctx.channel.guild.id
                 and self.bot.get_guild(ctx.guild.id) is ctx.guild)
 
@@ -152,6 +241,8 @@ class NewsCog(commands.Cog):
             return
         try:
             text = await self._run(ctx, action, raw)
+            if self.archive and self.live() and action in ("stop", "start", "recipient", "configure"):
+                await self.checkpoint()
         except Hold as exc:
             text = str(exc)
         except sqlite3.Error:
@@ -262,6 +353,8 @@ class NewsCog(commands.Cog):
         if self.live() and self.poll.next_iteration:
             next_run = self.poll.next_iteration.astimezone(self.now().tzinfo).strftime("%Y-%m-%d %H:%M KST")
         storage = "단일 인스턴스 영속성 확인 설정 · DB 열림" if self.live() else self.problem
+        if self.archive and self.live():
+            storage = "비공개 보관함 · 읽기 확인"
         lines = [
             f"한 판 더 · {day} 점검", f"노션   {connection}",
             "필수 13개 열   " + schema_report(properties, SCHEMA),
@@ -281,6 +374,11 @@ class NewsCog(commands.Cog):
 
     async def _run(self, ctx, action, raw):
         guild_id = ctx.guild.id
+        if action == "archive":
+            require(raw == "확인", "비공개 보관함에 기록 파일 하나를 만들려면 !뉴스보관함 확인")
+            await self.open_archive(ctx)
+            require(self.live(), self.problem)
+            return "비공개 발송 기록을 확인했습니다. !뉴스점검으로 발송함도 확인하세요."
         if action == "preview" and self.inbox:
             return await self._preview(guild_id)
         if action == "diagnose":
@@ -306,6 +404,8 @@ class NewsCog(commands.Cog):
             async with self.channel_locks[guild_id]:
                 require(self.authorized(ctx) and self.live(), "설정 보류")
                 require(self.panel_for(guild_id) != channel_id, CONFLICT)
+                require(not self.archive or self.archive.channel_id != channel_id,
+                        "보관함과 뉴스 발행 채널은 분리해 주세요.")
                 destination(self.bot, guild_id, channel_id)
                 store.configure(guild_id, channel_id)
             return f"뉴스 채널 <#{channel_id}> 설정 완료 · 구독 중지"
@@ -324,6 +424,10 @@ class NewsCog(commands.Cog):
     @commands.command(name="뉴스채널설정")
     async def configure(self, ctx, *, channel: str = ""):
         await self._command(ctx, "configure", channel)
+
+    @commands.command(name="뉴스보관함")
+    async def archive_setup(self, ctx, *, option: str = ""):
+        await self._command(ctx, "archive", option)
 
     @commands.command(name="뉴스미리보기")
     async def preview(self, ctx):

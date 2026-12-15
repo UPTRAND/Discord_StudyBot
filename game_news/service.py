@@ -73,13 +73,15 @@ def delivery_result(record):
 
 
 class NewsService:
-    def __init__(self, bot, store: NewsStore, inbox: Inbox, now, live, panel_for=lambda gid: None):
+    def __init__(self, bot, store: NewsStore, inbox: Inbox, now, live, panel_for=lambda gid: None,
+                 *, checkpoint=None):
         self.bot = bot
         self.store = store
         self.inbox = inbox
         self.now = now
         self.live = live
         self.panel_for = panel_for
+        self.checkpoint = checkpoint
 
     def channel(self, sub):
         require(self.panel_for(sub.guild_id) != sub.channel_id, CONFLICT)
@@ -105,6 +107,8 @@ class NewsService:
         key = key_for(day)
         if not self.store.claim_alert(sub.guild_id, key, kind, reason, now):
             return
+        if self.checkpoint:
+            await self.checkpoint()
         result = "수신자 미설정"
         member_id = self.store.recipient(sub.guild_id)
         if member_id:
@@ -127,6 +131,8 @@ class NewsService:
             except Exception:
                 result = "권한 확인 또는 DM 실패"
         self.store.finish_alert(sub.guild_id, key, kind, result)
+        if self.checkpoint:
+            await self.checkpoint()
 
     async def _read(self, day, subscribers):
         try:
@@ -201,13 +207,26 @@ class NewsService:
             await self._alert(sub, issue.day, "발송 장애", "저장소 점유 실패 · 발송 보류")
             return
 
-        # No await between the final checks/claim and handing the request to Discord.
+        # Local SQLite commits are synchronous. A remote journal must acknowledge the claim
+        # before Discord is contacted, and any setting changed during that wait wins.
+        if self.checkpoint:
+            await self.checkpoint()
+            now = self.now()
+            if (not self.live() or self.inbox.blocked or not self.bot.is_ready()
+                    or self.store.subscription(sub.guild_id) != sub or now.date() != issue.day
+                    or now.time() < time(9) or (prior is None and now.time() >= time(9, 30))
+                    or self.channel(sub).id != channel.id):
+                self.store.unknown(sub.guild_id, issue, now)
+                await self.checkpoint()
+                return
         try:
             message = await _publish(channel, issue, original, publication)
             require((not prior or prior.message_id == message.id) and
                     matches(message, self.bot.user.id, sub, start, body_hash, issue.revision), UNKNOWN)
             self.store.confirm(sub.guild_id, issue.key, issue.revision,
                                message.id, message.jump_url, self.now())
+            if self.checkpoint:
+                await self.checkpoint()
         except (Exception, asyncio.CancelledError) as exc:
             # A failed response or commit does not prove that Discord rejected the request.
             try:
