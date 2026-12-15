@@ -191,15 +191,20 @@ class NewsCog(commands.Cog):
         ledger = "ready" if self.live() else "waiting" if self.archive_target else "off"
         status = "unconfigured"
         if self.inbox:
+            stage = "schema"
             try:
                 fields = await self.inbox.schema()
                 required = schema_report(fields, SCHEMA) == "정상"
                 extras = schema_report(fields, OPTIONAL) == "정상"
+                stage = "issue"
                 issue = await self.inbox.read(self.now().date())
                 state = "missing" if not issue else "held" if issue.hold_reason else "validated"
                 status = f"connected required={required} optional={extras} issue={state}"
-            except Exception:
-                status = "access-or-format-error" if self.inbox.blocked else "check-failed"
+            except Exception as exc:
+                reason = "request" if self.inbox.blocked or self.inbox.retry_at else "validation"
+                if isinstance(exc, Hold) and str(exc).startswith("필수 열 누락"):
+                    reason = "missing-fields"
+                status = f"check-failed step={stage} http={self.inbox.last_http_status} reason={reason}"
         print(f"[NEWS] notion={status} ledger={ledger}", flush=True)
 
     async def cog_unload(self):

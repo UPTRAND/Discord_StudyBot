@@ -77,6 +77,8 @@ class Inbox:
         self.blocked = ""
         self.retry_at = None
         self.failures = 0
+        self.columns = list(SCHEMA | OPTIONAL)
+        self.last_http_status = None
 
     def _defer(self, retry_after=None):
         self.failures = min(self.failures + 1, 5)
@@ -96,9 +98,13 @@ class Inbox:
                 headers={"Authorization": "Bearer " + self._token, "Notion-Version": VERSION},
                 timeout=aiohttp.ClientTimeout(total=10),
             )
+            # The December 2026 API returns only titles unless the query string selects columns.
+            self.last_http_status = None
             request = (self.session.get(self.url.removesuffix("/query"), **options) if payload is None
-                       else self.session.post(self.url, json=payload, **options))
+                       else self.session.post(self.url, params={"filter_properties": self.columns},
+                                              json=payload, **options))
             async with request as response:
+                self.last_http_status = response.status
                 if response.status in (408, 429) or 500 <= response.status < 600:
                     self._defer(response.headers.get("Retry-After"))
                 if response.status != 200:
@@ -114,6 +120,7 @@ class Inbox:
         async with self.lock:
             data = await self._query(None)
             require(isinstance(data, dict) and isinstance(data.get("properties"), dict), PAGE_ERROR)
+            self.columns = [*SCHEMA, *(name for name in OPTIONAL if name in data["properties"])]
             return data["properties"]
 
     async def read(self, day: date) -> Issue | None:

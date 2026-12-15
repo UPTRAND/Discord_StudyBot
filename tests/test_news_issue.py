@@ -3,7 +3,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from game_news.issue import Hold, render
-from game_news.notion import Inbox, flatten
+from game_news.notion import Inbox, OPTIONAL, SCHEMA, flatten
 from tests.news_fakes import DAY, HOSTS, KEY, READY, SAMPLE, Response, Session, at, batch, page
 
 
@@ -100,6 +100,8 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(url, f"https://api.notion.com/v1/data_sources/{UUID(int=1)}/query")
         self.assertFalse(first["allow_redirects"])
         self.assertEqual(first["headers"]["Notion-Version"], "2026-12-01")
+        self.assertEqual(set(first["params"]["filter_properties"]), set(SCHEMA) | set(OPTIONAL))
+        self.assertEqual(first["params"], second["params"])
         self.assertEqual(first["json"], {"filter": {"or": [
             {"property": "발행 키", "title": {"equals": KEY}},
             {"property": "기준일", "date": {"equals": DAY.isoformat()}},
@@ -119,6 +121,23 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.session.queue = pages
             with self.assertRaises(Hold):
                 await self.inbox.read(DAY)
+
+    async def test_december_title_only_default_and_legacy_source(self):
+        # Since Notion 2026-12-01, omitting filter_properties only returns a page title.
+        class December(Session):
+            def post(self, url, **opts):
+                wanted = opts.get("params", {}).get("filter_properties", ["발행 키"])
+                data = batch(READY)
+                props = data["results"][0]["properties"]
+                self.wanted = set(wanted)
+                data["results"][0]["properties"] = {k: v for k, v in props.items() if k in wanted}
+                return Response(data)
+        session = December()
+        session.row = READY
+        inbox = Inbox(session, "offline", UUID(int=1), HOSTS, lambda: self.now)
+        await inbox.schema()
+        self.assertEqual((await inbox.read(DAY)).headline, READY["대표 소식"])
+        self.assertEqual(session.wanted, set(SCHEMA))
 
     async def test_backoff_and_retry_after(self):
         self.session.queue = [Response(status=429, headers={"Retry-After": "170"}),
