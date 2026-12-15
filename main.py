@@ -26,7 +26,7 @@
 #
 # ✅ 출퇴근 기록
 # - 로그 채널에는 [STUDYLOG] 출근/퇴근만 기록하고 휴식 상세는 데이터 파일에 보관
-# - !리플레이 : 마지막 정산 이후의 로그만 읽어 상태를 재구성
+# - !리플레이 : 이번 주 기록 복구 / !리플레이 전체 : 이전 주까지 복구
 #   (로그 채널 권한이 있어야 합니다: 읽기 메시지 기록/읽기)
 # ------------------------------------------------------------
 
@@ -34,6 +34,7 @@ import os
 import re
 import sys
 from contextlib import nullcontext, suppress
+from copy import deepcopy
 from io import BytesIO
 import json
 import asyncio
@@ -270,12 +271,15 @@ def ensure_week_current(guild_data: Dict[str, Any]) -> bool:
 
 
 def ensure_user(guild_data: Dict[str, Any], member: discord.Member) -> Dict[str, Any]:
-    uid = str(member.id)
+    return ensure_user_by_id(guild_data, str(member.id), member.display_name)
+
+
+def ensure_user_by_id(guild_data: Dict[str, Any], uid: str, name: str) -> Dict[str, Any]:
     users = guild_data["users"]
     u = users.get(uid)
     if not u:
         u = {
-            "name": member.display_name,
+            "name": name,
             "status": "off",
             "start_time": None,
             "break_start": None,
@@ -291,7 +295,7 @@ def ensure_user(guild_data: Dict[str, Any], member: discord.Member) -> Dict[str,
         }
         users[uid] = u
     else:
-        u["name"] = member.display_name
+        u["name"] = name
         u.setdefault("status", "off")
         u.setdefault("start_time", None)
         u.setdefault("break_start", None)
@@ -1995,138 +1999,190 @@ async def edit_tier_count(ctx: commands.Context, member: discord.Member, tier: s
 
 
 # ------------------------------------------------------------
-# ✅ 이벤트 소싱: !리플레이
-# - 로그 채널의 메시지를 읽어 상태를 재구성
-# - 마지막 정산 이후부터 읽는다. 구버전의 휴식 로그도 지원한다.
+# 출퇴근 로그 복구. Discord 기록을 모두 읽을 때까지 실제 공부 데이터는 변경하지 않는다.
 # ------------------------------------------------------------
+class StudyReplay:
+    def __init__(self, now: datetime, reset_id: Optional[int]):
+        self.now = now
+        self.week_start = datetime.combine(week_start_kst(now.date()), time.min, tzinfo=KST)
+        self.reset_id = reset_id or 0
+        self.data = {"users": {}}
+        self.sessions = {}
+        self.scanned = self.skipped = self.checkouts = 0
+        self.first_day = self.last_day = None
+
+    def read(self, message: discord.Message, bot_id: int):
+        self.scanned += 1
+        if message.author.id != bot_id or message.webhook_id is not None:
+            return
+        evt = parse_log_line(message.content.strip())
+        if not evt:
+            return
+
+        action = evt["action"]
+        uid = evt.get("uid", "")
+        ts = iso_to_dt(evt.get("ts"))
+        if not ts or ts > self.now:
+            self.skipped += 1
+            return
+        if action == "weekly_reset" and uid in ("SYSTEM", "0"):
+            if message.id > self.reset_id:
+                self.reset_id = message.id
+                self.sessions.clear()
+                for u in self.data["users"].values():
+                    u["weekly_total_sec"] = 0
+            return
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", uid):
+            self.skipped += 1
+            return
+
+        if action == "checkin":
+            self.sessions[uid] = dict(name=evt.get("name") or uid, id=message.id,
+                                      status="work", start_time=dt_to_iso(ts),
+                                      break_start=None, total_break_today=0)
+            return
+
+        if action in ("break_start", "break_end"):
+            u = self.sessions.get(uid)
+            if u and action == "break_start" and u["status"] == "work":
+                u.update(status="break", break_start=dt_to_iso(ts))
+            elif u and action == "break_end" and u["status"] == "break":
+                u.update(total_break_today=current_break_sec(u, ts), status="work", break_start=None)
+            return
+
+        if action != "checkout":
+            return
+        session = self.sessions.pop(uid, None)
+        raw = evt.get("studied_sec", "")
+        if not re.fullmatch(r"[0-9]{1,10}(?:\.0+)?", raw):
+            self.skipped += 1
+            return
+        seconds = int(raw.split(".")[0])
+        day = ts.date().isoformat()
+        u = ensure_user_by_id(self.data, uid, evt.get("name") or uid)
+        add_recorded_study_sec(u, day, seconds)
+        if session and iso_to_dt(session["start_time"]).date() == ts.date():
+            add_recorded_break_sec(u, day, current_break_sec(session, ts))
+        if ts >= self.week_start and message.id > self.reset_id:
+            u["weekly_total_sec"] += seconds
+
+        streak = evt.get("streak", "")
+        if re.fullmatch(r"[0-9]{1,8}", streak):
+            u["streak"] = int(streak)
+        elif u["last_work_date"] != day:
+            yesterday = (ts.date() - timedelta(days=1)).isoformat()
+            u["streak"] = u["streak"] + 1 if u["last_work_date"] == yesterday else 1
+        u["best_streak"] = max(u["best_streak"], u["streak"])
+        u["last_work_date"] = day
+        self.checkouts += 1
+        self.first_day = min(self.first_day or day, day)
+        self.last_day = max(self.last_day or day, day)
+
+    def finish(self):
+        # 오래된 퇴근 누락을 여러 날 이어진 세션으로 복원하지 않는다.
+        for uid, session in self.sessions.items():
+            if session["id"] > self.reset_id and iso_to_dt(session["start_time"]).date() == self.now.date():
+                u = ensure_user_by_id(self.data, uid, session["name"])
+                for field in ("status", "start_time", "break_start", "total_break_today"):
+                    u[field] = session[field]
+
+    def merge(self, users: dict):
+        # 배포 후 새로 저장한 기록과 로그에 동시에 있는 세션을 두 번 더하지 않는다.
+        target = {"users": users}
+        for uid, recovered in self.data["users"].items():
+            name = users.get(uid, {}).get("name") or recovered["name"]
+            u = ensure_user_by_id(target, uid, name)
+            for field in ("daily_sec", "daily_break_sec"):
+                for day, seconds in recovered[field].items():
+                    u[field][day] = max(int(u[field].get(day, 0)), seconds)
+
+            last = recovered["last_work_date"]
+            if last:
+                recompute_lifetime_total(u)
+                if last >= self.week_start.date().isoformat():
+                    # 수동 정산 전 기록은 일별/누적에는 남기고 새 랭킹에서 제외한다.
+                    if self.reset_id > discord.utils.time_snowflake(self.week_start):
+                        u["weekly_total_sec"] = recovered["weekly_total_sec"]
+                    else:
+                        recompute_weekly_total(u, self.now)
+                if last >= (u.get("last_work_date") or ""):
+                    u.update(last_work_date=last, streak=recovered["streak"])
+                u["best_streak"] = max(u["best_streak"], recovered["best_streak"])
+
+            if u["status"] == "off" and recovered["status"] != "off":
+                for field in ("status", "start_time", "break_start", "total_break_today"):
+                    u[field] = recovered[field]
+
+
 @bot.command(name="리플레이")
-async def replay_from_logs(ctx: commands.Context):
+async def replay_from_logs(ctx: commands.Context, scope: str = ""):
     if not ctx.guild:
         return
     if not is_admin_ctx(ctx):
         await ctx.send("이 명령어는 관리자만 사용할 수 있습니다.")
         return
+    if scope not in ("", "전체"):
+        await ctx.send("이번 주는 `!리플레이`, 모든 기간은 `!리플레이 전체`를 사용하세요.")
+        return
 
     async with store.lock:
         g = ensure_guild(store.data, ctx.guild.id)
         log_id = g.get("log_channel_id")
-        last_reset_id = g.get("last_weekly_reset_log_id")
+        reset_id = g.get("last_weekly_reset_log_id")
+        original = deepcopy(g["users"])
 
     if not log_id:
-        await ctx.send("먼저 `!로그채널설정 #채널`로 로그 채널을 지정해 주세요.")
+        await ctx.send("먼저 `!로그채널설정 #채널`로 기존 출퇴근 로그 채널을 지정해 주세요.")
         return
-
     log_ch = ctx.guild.get_channel(int(log_id))
     if not isinstance(log_ch, discord.TextChannel):
-        await ctx.send("로그 채널을 찾지 못했습니다. 채널 삭제/권한을 확인해 주세요.")
+        await ctx.send("로그 채널을 찾지 못했습니다. 채널 설정과 접근 권한을 확인해 주세요.")
         return
 
-    # 1) 현재 상태를 리셋(유저는 남기고 상태만 초기화)
+    replay = StudyReplay(now_kst(), reset_id)
+    after = None if scope == "전체" else discord.Object(id=discord.utils.time_snowflake(replay.week_start))
+    try:
+        async for msg in log_ch.history(limit=None, oldest_first=True, after=after, before=ctx.message):
+            replay.read(msg, ctx.guild.me.id)
+    except (discord.HTTPException, aiohttp.ClientError, OSError):
+        await ctx.send("기록을 끝까지 읽지 못해 복구하지 않았습니다. 로그 채널 보기·메시지 기록 읽기 권한과 연결 상태를 확인하세요.")
+        return
+
+    replay.finish()
+    count = len(replay.data["users"])
+    if not count:
+        hint = "이전 주까지 읽으려면 `!리플레이 전체`를 사용하세요." if not scope else "로그 채널과 메시지 기록 읽기 권한을 확인하세요."
+        await ctx.send(f"{replay.scanned}건을 읽었지만 이 봇의 복구 가능한 [STUDYLOG] 기록이 없습니다. "
+                       f"기존 데이터는 유지했습니다. {hint}")
+        return
+
     async with store.lock:
         g = ensure_guild(store.data, ctx.guild.id)
-        for uid, u in g.get("users", {}).items():
-            u["status"] = "off"
-            u["start_time"] = None
-            u["break_start"] = None
-            u["total_break_today"] = 0
-        store.save_now_locked()
-
-    # 2) 로그를 읽어 이벤트 적용
-    applied = 0
-    scanned = 0
-
-    # 데이터 파일이 유실되어 정산 기준점이 없으면 이번 주 월요일부터 읽는다.
-    week_start = datetime.combine(week_start_kst(now_kst().date()), time.min, tzinfo=KST)
-    after_obj = discord.Object(id=int(last_reset_id)) if last_reset_id else week_start
-
-    async for msg in log_ch.history(limit=2000, oldest_first=True, after=after_obj):
-        scanned += 1
-        if not msg.content.startswith(LOG_PREFIX):
-            continue
-
-        evt = parse_log_line(msg.content)
-        if not evt:
-            continue
-
-        action = evt.get("action")
-        uid = evt.get("uid")
-        ts = iso_to_dt(evt.get("ts"))
-        if not action or not uid or not ts:
-            continue
-
-        # SYSTEM weekly_reset이면 기준점 갱신
-        if uid == "SYSTEM" and action == "weekly_reset":
-            async with store.lock:
-                g = ensure_guild(store.data, ctx.guild.id)
-                g["last_weekly_reset_log_id"] = msg.id
-                # weekly_reset 이후 주간 누적은 이미 0이라는 전제로 진행
+        if (g["users"] != original or g.get("log_channel_id") != log_id
+                or g.get("last_weekly_reset_log_id") != reset_id or now_kst().date() != replay.now.date()):
+            result = "복구 중 기록이나 설정이 변경돼 저장하지 않았습니다. 다시 실행해 주세요."
+        else:
+            replay.merge(original)
+            previous = g["users"]
+            g["users"] = original
+            g["last_weekly_reset_log_id"] = replay.reset_id or None
+            try:
                 store.save_now_locked()
-            continue
+            except OSError:
+                g["users"] = previous
+                g["last_weekly_reset_log_id"] = reset_id
+                result = "파일 저장에 실패해 복구를 취소했습니다. 기존 기록은 유지했습니다."
+            else:
+                result = None
 
-        member = ctx.guild.get_member(int(uid))
-        if not member:
-            continue
-
-        async with store.lock:
-            g = ensure_guild(store.data, ctx.guild.id)
-            ensure_week_current(g)
-            u = ensure_user(g, member)
-
-            if action == "checkin":
-                # 출근
-                u["status"] = "work"
-                u["start_time"] = evt.get("ts")
-                u["break_start"] = None
-                u["total_break_today"] = 0
-                applied += 1
-
-            elif action == "break_start":
-                if u.get("status") == "work":
-                    u["status"] = "break"
-                    u["break_start"] = evt.get("ts")
-                    applied += 1
-
-            elif action == "break_end":
-                if u.get("status") == "break":
-                    bs = iso_to_dt(u.get("break_start"))
-                    now_dt = ts
-                    delta = int((now_dt - bs).total_seconds()) if bs else 0
-                    u["total_break_today"] = int(u.get("total_break_today", 0)) + max(delta, 0)
-                    u["status"] = "work"
-                    u["break_start"] = None
-                    applied += 1
-
-            elif action == "checkout":
-                # 퇴근: 로그에 studied_sec가 있으면 그걸 주간 누적에 반영
-                try:
-                    studied_sec = int(float(evt.get("studied_sec", "0")))
-                except Exception:
-                    studied_sec = 0
-
-                u["weekly_total_sec"] = int(u.get("weekly_total_sec", 0)) + max(studied_sec, 0)
-
-                # 스트릭/last_work_date는 로그에 있으면 반영
-                streak_s = evt.get("streak")
-                tier_s = evt.get("tier")
-                if streak_s and streak_s.isdigit():
-                    u["streak"] = int(streak_s)
-                u["last_work_date"] = ts.date().isoformat()
-
-                # 상태 종료
-                u["status"] = "off"
-                u["start_time"] = None
-                u["break_start"] = None
-                u["total_break_today"] = 0
-                applied += 1
-
-            store.save_now_locked()
-
-    # 3) 대시보드 갱신
-    async with store.lock:
-        g2 = ensure_guild(store.data, ctx.guild.id)
-    await update_dashboard(ctx.guild, g2, last_actor=None, force=True)
-
-    await ctx.send(f"✅ 리플레이 완료: scanned={scanned}, applied={applied}\n(기준: last_weekly_reset_log_id={last_reset_id})")
+    if result:
+        await ctx.send(result)
+        return
+    await update_dashboard(ctx.guild, g, force=True)
+    period = f"{replay.first_day} ~ {replay.last_day}" if replay.checkouts else "오늘 진행 중인 세션만 복구"
+    await ctx.send(f"✅ 리플레이 완료 · {period}\n메시지 {replay.scanned}건 · 사용자 {count}명 · "
+                   f"퇴근 {replay.checkouts}건 · 형식 오류 {replay.skipped}건\n"
+                   "개인 기록은 `!유저기록보기 @유저`로 확인하세요.")
 
 
 # ------------------------------------------------------------
