@@ -13,9 +13,8 @@
 # 4) (선택) !패널복구               (패널 메시지ID가 날아갔을 때, 현재 채널에서 찾아 재등록)
 #
 # ✅ 자동 기능
-# - (1) 일요일 KST 12:00 자동 주간정산
+# - (1) 월요일 KST 00:00 자동 주간정산
 #       📌 안내 메시지 → 랭킹 출력 → 초기화 완료 메시지
-#       (정산 결과는 로그 채널에도 함께 남김)
 # - (2) 현황판 조건부 갱신: 활동(work/break) 있으면 1분, 없으면 5분
 # - (3) 버튼(출근/휴식/복귀/퇴근) 누를 때마다 즉시 현황판 업데이트
 #
@@ -25,13 +24,16 @@
 # - Interaction 응답 표준화: 버튼 콜백 시작 즉시 defer + 예외(Unknown interaction) 방어
 # - 응답 후 작업 분리: 로그 전송/현황판 수정은 create_task로 분리
 #
-# ✅ 이벤트 소싱(로그=진짜 데이터) 옵션
-# - 로그 채널에 [STUDYLOG] 라인으로 모든 이벤트를 기록
-# - !리플레이 : "마지막 weekly_reset 이후부터" 로그만 읽어 상태를 재구성
+# ✅ 출퇴근 기록
+# - 로그 채널에는 [STUDYLOG] 출근/퇴근만 기록하고 휴식 상세는 데이터 파일에 보관
+# - !리플레이 : 마지막 정산 이후의 로그만 읽어 상태를 재구성
 #   (로그 채널 권한이 있어야 합니다: 읽기 메시지 기록/읽기)
 # ------------------------------------------------------------
 
 import os
+import re
+import sys
+from contextlib import nullcontext
 import json
 import asyncio
 import hashlib
@@ -46,6 +48,14 @@ import aiohttp
 from aiohttp import web
 
 from zoneinfo import ZoneInfo
+
+from game_news.cog import NewsCog
+
+# Redirected Windows consoles can use cp949 even when the source is UTF-8.
+if sys.platform == "win32":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
 
 
 # ------------------------------------------------------------
@@ -222,7 +232,7 @@ def ensure_guild(data: Dict[str, Any], guild_id: int) -> Dict[str, Any]:
             "last_settlement_week_start": None,
             "users": {},
             "dashboard_hash": None,
-            # ✅ 이벤트 소싱 최적화: 마지막 weekly_reset 로그 메시지 ID
+            # 정산 시각에 해당하는 Discord ID (구버전은 weekly_reset 메시지 ID)
             "last_weekly_reset_log_id": None,
             "monitored_voice_channel_ids": [],
             "call_alert_last_at": None,
@@ -536,19 +546,6 @@ def make_log(action: str, member: discord.Member, ts: datetime, **fields) -> str
     return f"{LOG_PREFIX} " + "; ".join(parts)
 
 
-def make_system_log(action: str, ts: datetime, **fields) -> str:
-    base = {
-        "action": action,
-        "uid": "SYSTEM",
-        "name": "SYSTEM",
-        "ts": dt_to_iso(ts),
-    }
-    for k, v in fields.items():
-        base[k] = safe_str(v)
-    parts = [f"{k}={base[k]}" for k in base]
-    return f"{LOG_PREFIX} " + "; ".join(parts)
-
-
 def parse_log_line(line: str) -> Optional[Dict[str, str]]:
     """[STUDYLOG] k=v; k=v 형태 파싱"""
     if not line.startswith(LOG_PREFIX):
@@ -591,47 +588,13 @@ async def send_log_text(guild: discord.Guild, guild_data: Dict[str, Any], text: 
         return None
 
 
-async def send_settlement_message_both(
-    guild: discord.Guild,
-    guild_data: Dict[str, Any],
-    settlement_channel: discord.TextChannel,
-    content: str
-):
-    # 정산 채널
-    await send_to_channel(settlement_channel, content)
-
-    # 로그 채널(중복 방지)
-    log_id = guild_data.get("log_channel_id")
-    if log_id and int(log_id) != settlement_channel.id:
-        log_ch = guild.get_channel(int(log_id))
-        if isinstance(log_ch, discord.TextChannel):
-            await send_to_channel(log_ch, content)
-
-
 async def send_alert_text(guild: discord.Guild, guild_data: Dict[str, Any], content: str):
-    """사용자용 알림은 패널 채널과 로그 채널에 함께 보낸다."""
-    targets: List[discord.TextChannel] = []
-
-    panel = guild_data.get("panel", {})
-    panel_id = panel.get("channel_id")
-    if panel_id:
-        ch = guild.get_channel(int(panel_id))
-        if isinstance(ch, discord.TextChannel):
-            targets.append(ch)
-
-    log_id = guild_data.get("log_channel_id")
-    if log_id:
-        ch = guild.get_channel(int(log_id))
-        if isinstance(ch, discord.TextChannel) and all(t.id != ch.id for t in targets):
-            targets.append(ch)
-
-    if not targets:
-        fallback = get_settlement_channel(guild, guild_data)
-        if fallback:
-            targets.append(fallback)
-
-    for channel in targets:
-        await send_to_channel(channel, content)
+    """사용자용 알림은 현황판에 보내고 출퇴근 로그에는 복사하지 않는다."""
+    panel_id = guild_data.get("panel", {}).get("channel_id")
+    channel = guild.get_channel(int(panel_id)) if panel_id else None
+    if not isinstance(channel, discord.TextChannel):
+        channel = get_settlement_channel(guild, guild_data)
+    await send_to_channel(channel, content)
 
 
 # ------------------------------------------------------------
@@ -705,6 +668,55 @@ async def fetch_panel_message(guild: discord.Guild, guild_data: Dict[str, Any]) 
         return None
 
 
+def panel_channel_id(guild_id):
+    return store.data["guilds"].get(str(guild_id), {}).get("panel", {}).get("channel_id")
+
+
+def news_cog():
+    cog = bot.get_cog("NewsCog") if hasattr(bot, "get_cog") else None
+    return cog if isinstance(cog, NewsCog) else None
+
+
+def panel_lock(guild_id):
+    news = news_cog()
+    return news.channel_locks[guild_id] if news else nullcontext()
+
+
+def news_protection(guild_id, channel_id):
+    news = news_cog()
+    return news.protection(guild_id, channel_id) if news else (False, set())
+
+
+async def notify_panel_conflict(ctx):
+    try:
+        await ctx.author.send("뉴스 채널과 겹치거나 설정 확인이 불가능해 현황판 등록을 보류합니다.",
+                              allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+    except (discord.HTTPException, aiohttp.ClientError, TimeoutError):
+        pass
+
+
+def looks_like_news(message):
+    if "한 판 더" in (getattr(message, "content", "") or ""):
+        return True
+    return any("한 판 더" in str(embed.to_dict()) for embed in getattr(message, "embeds", []))
+
+
+def known_study_message(message):
+    """Allow only recognisable study posts, never an arbitrary bot-authored message."""
+    if looks_like_news(message) or getattr(message, "attachments", None):
+        return False
+    embeds = getattr(message, "embeds", [])
+    content = getattr(message, "content", "") or ""
+    if embeds:
+        return len(embeds) == 1 and not content and embeds[0].title == "📅 스터디 현황판"
+    return bool(re.fullmatch(
+        r"☕ <@!?\d+>님(?:이 휴식을 시작했습니다|이 \d+분째 휴식 중입니다)\."
+        r"|▶ <@!?\d+>님이 \d+시간 \d+분 휴식 후 복귀했습니다\."
+        r"|📌 \*\*이번 주 종료!\*\* 지금부터 주간정산을 시작합니다\."
+        r"|✅ 주간 정산이 완료되어 이번 주 누적 시간이 초기화되었습니다\."
+        r"|이번 주 누적 기록이 없습니다\. \(초기화 완료\)", content))
+
+
 async def update_dashboard(
     guild: discord.Guild,
     guild_data: Dict[str, Any],
@@ -713,7 +725,13 @@ async def update_dashboard(
 ):
     """현황판 임베드 갱신 (해시 동일하면 edit 생략)"""
     msg = await fetch_panel_message(guild, guild_data)
-    if not msg:
+    if not msg or looks_like_news(msg):
+        return
+    _, protected = news_protection(guild.id, guild_data["panel"]["channel_id"])
+    if protected is None:
+        if msg.author.id != guild.me.id or not getattr(msg, "embeds", None) or not known_study_message(msg):
+            return
+    elif msg.id in protected:
         return
 
     desc = build_dashboard_text(guild_data)
@@ -729,6 +747,60 @@ async def update_dashboard(
         await msg.edit(embed=embed, view=StudyView())
     except Exception:
         pass
+
+
+async def refresh_weekly_panel(guild: discord.Guild, g: Dict[str, Any], cutoff: datetime):
+    """새 현황판을 확보한 뒤 자정 이전의 확인된 스터디 메시지만 정리한다."""
+    panel = g["panel"].copy()
+    channel_id = panel.get("channel_id")
+    channel = guild.get_channel(int(channel_id)) if channel_id else None
+    if not isinstance(channel, discord.TextChannel) or not panel.get("message_id"):
+        return
+
+    conflict, protected = news_protection(guild.id, channel.id)
+    if conflict or protected is None or panel["message_id"] in protected:
+        await update_dashboard(guild, g, force=True)
+        return
+
+    me = guild.me
+    perms = channel.permissions_for(me)
+    if not (perms.view_channel and perms.read_message_history and perms.send_messages and perms.embed_links):
+        print(f"[PANEL {guild.id}] 주간 정리 생략: 현황판 채널 권한 부족")
+        await update_dashboard(guild, g, force=True)
+        return
+
+    old = await fetch_panel_message(guild, g)
+    if (not old or old.author.id != me.id or not getattr(old, "embeds", None)
+            or not known_study_message(old) or old.created_at >= cutoff
+            or g["panel"] != panel):
+        print(f"[PANEL {guild.id}] 주간 정리 생략: 기존 현황판 확인 실패")
+        return
+
+    try:
+        embed = build_dashboard_embed(guild, g)
+        new = await channel.send(embed=embed, view=StudyView())
+        async with store.lock:
+            if g["panel"] != panel:
+                return
+            g["panel"]["message_id"] = new.id
+            g["dashboard_hash"] = dashboard_hash(embed.description)
+            store.save_now_locked()
+
+        async with panel_lock(guild.id):
+            conflict, protected = news_protection(guild.id, channel.id)
+            if conflict or protected is None or g["panel"] != {"channel_id": channel_id, "message_id": new.id}:
+                return
+
+            def can_delete(message: discord.Message) -> bool:
+                return (message.author.id == me.id and message.id != new.id
+                        and message.created_at < cutoff and message.id not in protected
+                        and known_study_message(message))
+
+            await channel.purge(limit=None, before=cutoff, check=can_delete,
+                                bulk=perms.manage_messages, reason="스터디 현황판 주간 초기화")
+    except (discord.HTTPException, OSError) as exc:
+        print(f"[PANEL {guild.id}] 주간 정리 실패 · {type(exc).__name__}")
+        await update_dashboard(guild, g, force=True)
 
 
 # ------------------------------------------------------------
@@ -837,14 +909,11 @@ def get_settlement_channel(guild: discord.Guild, guild_data: Dict[str, Any]) -> 
         if isinstance(ch, discord.TextChannel):
             return ch
 
-    # 3) 로그 채널
-    log_id = guild_data.get("log_channel_id")
-    if log_id:
-        ch = guild.get_channel(int(log_id))
-        if isinstance(ch, discord.TextChannel):
-            return ch
+    # 출퇴근 전용 로그를 다른 알림의 대체 채널로 사용하지 않는다.
+    if guild_data.get("log_channel_id"):
+        return None
 
-    # 4) fallback
+    # 설정된 채널이 없는 서버의 기존 기본값
     return guild.text_channels[0] if guild.text_channels else None
 
 
@@ -902,20 +971,15 @@ def roll_active_sessions_into_weekly(guild_data: Dict[str, Any], now: datetime):
 async def run_weekly_settlement(
     guild: discord.Guild,
     guild_data: Dict[str, Any],
-    settlement_channel: discord.TextChannel
+    settlement_channel: Optional[discord.TextChannel]
 ):
-    """안내 → 랭킹 → 초기화, 그리고 weekly_reset 로그도 남김"""
+    """정산 결과는 정산 채널에만 보내고 리플레이 기준점은 로컬에 저장한다."""
     now = now_kst()
     rollover_active_sessions(guild_data, now)
     roll_active_sessions_into_weekly(guild_data, now)
 
-    announce = "📌 **이번 주 종료!** 지금부터 주간정산을 시작합니다."
-    await send_settlement_message_both(guild, guild_data, settlement_channel, announce)
-
+    # 정산 도중 들어온 새 주의 출퇴근이 이전 주에 합산되지 않도록 전송 전에 집계를 닫는다.
     ranking_msg, reset_msg = build_weekly_ranking_lines(guild_data)
-    await send_settlement_message_both(guild, guild_data, settlement_channel, ranking_msg)
-    if reset_msg:
-        await send_settlement_message_both(guild, guild_data, settlement_channel, reset_msg)
 
     # 티어 횟수 기록 후 초기화
     for u in guild_data.get("users", {}).values():
@@ -927,11 +991,15 @@ async def run_weekly_settlement(
         u["weekly_total_sec"] = 0
     guild_data["week_start"] = week_start_kst(now.date()).isoformat()
 
-    # ✅ weekly_reset을 "로그"로도 남기고, 그 메시지 ID를 저장(이벤트 소싱 최적화 기준점)
-    reset_log = make_system_log("weekly_reset", now_kst(), week_start=guild_data.get("week_start"))
-    msg_id = await send_log_text(guild, guild_data, reset_log)
-    if msg_id:
-        guild_data["last_weekly_reset_log_id"] = msg_id
+    guild_data["last_weekly_reset_log_id"] = discord.utils.time_snowflake(now)
+
+    if settlement_channel:
+        await send_to_channel(settlement_channel, "📌 **이번 주 종료!** 지금부터 주간정산을 시작합니다.")
+        await send_to_channel(settlement_channel, ranking_msg)
+        if reset_msg:
+            await send_to_channel(settlement_channel, reset_msg)
+    else:
+        print(f"[STUDY {guild.id}] 정산 완료: 결과를 보낼 현황판 또는 정산 채널 없음")
 
 
 # ------------------------------------------------------------
@@ -1022,8 +1090,7 @@ class StudyView(discord.ui.View):
             return
 
         now = now_kst()
-        log_text = None
-        reply = ""
+        alert = None
 
         async with store.lock:
             g = ensure_guild(store.data, interaction.guild.id)
@@ -1039,10 +1106,10 @@ class StudyView(discord.ui.View):
             if st == "work":
                 u["status"] = "break"
                 u["break_start"] = dt_to_iso(now)
+                g["break_alerts"].pop(str(interaction.user.id), None)
                 store.save_now_locked()
-
-                log_text = make_log("break_start", interaction.user, now)
                 reply = "⏸ 휴식 시작!"
+                alert = f"☕ {interaction.user.mention}님이 휴식을 시작했습니다."
 
             elif st == "break":
                 bs = iso_to_dt(u.get("break_start"))
@@ -1053,19 +1120,17 @@ class StudyView(discord.ui.View):
                 u["break_start"] = None
                 store.save_now_locked()
 
-                log_text = make_log("break_end", interaction.user, now, break_sec=delta, total_break_today=u.get("total_break_today", 0))
                 reply = f"▶ 복귀 완료! (휴식 {fmt_hhmm(delta)})"
+                alert = f"▶ {interaction.user.mention}님이 {fmt_hhmm(delta)} 휴식 후 복귀했습니다."
             else:
                 reply = "알 수 없는 상태입니다."
 
         await interaction.followup.send(reply, ephemeral=True)
 
         async def after():
-            async with store.lock:
-                g2 = ensure_guild(store.data, interaction.guild.id)
-            if log_text:
-                await send_log_text(interaction.guild, g2, log_text)
-            await update_dashboard(interaction.guild, g2, last_actor=interaction.user, force=True)
+            if alert:
+                await send_alert_text(interaction.guild, g, alert)
+            await update_dashboard(interaction.guild, g, last_actor=interaction.user, force=True)
 
         schedule_after_response(after())
 
@@ -1286,6 +1351,14 @@ class MyBot(commands.Bot):
         if not study_safety_alerts.is_running():
             study_safety_alerts.start()
 
+        # 4) 뉴스는 별도 저장소와 세션을 사용하며 기본값은 비활성
+        news = self.get_cog("NewsCog")
+        if news is None:
+            news = NewsCog(self, now_kst, is_admin_ctx, panel_for=panel_channel_id)
+            await self.add_cog(news)
+        if news.live() and not news.poll.is_running():
+            news.poll.start()
+
         # 5) self ping
         self.loop.create_task(ping_self())
 
@@ -1306,6 +1379,14 @@ async def install_panel(ctx: commands.Context):
         await ctx.send("이 명령어는 관리자만 사용할 수 있습니다.")
         return
 
+    async with panel_lock(ctx.guild.id):
+        if news_protection(ctx.guild.id, ctx.channel.id)[0]:
+            await notify_panel_conflict(ctx)
+            return
+        await install_study_panel(ctx)
+
+
+async def install_study_panel(ctx):
     async with store.lock:
         g = ensure_guild(store.data, ctx.guild.id)
         ensure_week_current(g)
@@ -1354,13 +1435,22 @@ async def recover_panel(ctx: commands.Context):
         await ctx.send("이 명령어는 관리자만 사용할 수 있습니다.")
         return
 
+    async with panel_lock(ctx.guild.id):
+        conflict, protected = news_protection(ctx.guild.id, ctx.channel.id)
+        if conflict or protected is None:
+            await notify_panel_conflict(ctx)
+            return
+        await recover_study_panel(ctx, protected)
+
+
+async def recover_study_panel(ctx, protected):
     target: Optional[discord.Message] = None
 
     # 최근 메시지에서 봇이 보낸 "📅 스터디 현황판" 임베드를 찾음
     async for msg in ctx.channel.history(limit=100):
         if msg.author.id != bot.user.id:
             continue
-        if not msg.embeds:
+        if not msg.embeds or msg.id in protected or not known_study_message(msg):
             continue
         emb = msg.embeds[0]
         if (emb.title or "") == "📅 스터디 현황판":
@@ -1407,7 +1497,7 @@ async def set_log_channel(ctx: commands.Context, channel_arg: str):
         g["log_channel_id"] = ch.id
         store.save_now_locked()
 
-    await ctx.send(f"✅ 로그 채널이 설정되었습니다: {ch.mention}\n이제 출근/휴식/복귀/퇴근/정산 이벤트가 모두 기록됩니다.")
+    await ctx.send(f"✅ 로그 채널이 설정되었습니다: {ch.mention}\n출근과 퇴근만 기록합니다.")
 
 
 @bot.command(name="정산채널설정")
@@ -1854,7 +1944,7 @@ async def edit_tier_count(ctx: commands.Context, member: discord.Member, tier: s
 # ------------------------------------------------------------
 # ✅ 이벤트 소싱: !리플레이
 # - 로그 채널의 메시지를 읽어 상태를 재구성
-# - “마지막 weekly_reset 이후부터”만 읽도록 최적화
+# - 마지막 정산 이후부터 읽는다. 구버전의 휴식 로그도 지원한다.
 # ------------------------------------------------------------
 @bot.command(name="리플레이")
 async def replay_from_logs(ctx: commands.Context):
@@ -1892,8 +1982,9 @@ async def replay_from_logs(ctx: commands.Context):
     applied = 0
     scanned = 0
 
-    # after 기준: 마지막 weekly_reset 메시지 이후만
-    after_obj = discord.Object(id=int(last_reset_id)) if last_reset_id else None
+    # 데이터 파일이 유실되어 정산 기준점이 없으면 이번 주 월요일부터 읽는다.
+    week_start = datetime.combine(week_start_kst(now_kst().date()), time.min, tzinfo=KST)
+    after_obj = discord.Object(id=int(last_reset_id)) if last_reset_id else week_start
 
     async for msg in log_ch.history(limit=2000, oldest_first=True, after=after_obj):
         scanned += 1
@@ -2089,38 +2180,33 @@ async def auto_weekly_settlement():
     if not bot.is_ready():
         return
     # 월요일 00:00에 지난주를 닫고 새 주를 시작
-    if now_kst().weekday() != 0:
+    now = now_kst()
+    if now.weekday() != 0:
         return
 
+    cutoff = datetime.combine(now.date(), time.min, tzinfo=KST)
+    panels = []
     for guild in bot.guilds:
-        # 데이터/채널만 확보하고 락 해제
         async with store.lock:
             g = ensure_guild(store.data, guild.id)
-            ensure_week_current(g)
-
-            current_ws = week_start_kst(now_kst().date()).isoformat()
-            if g.get("last_settlement_week_start") == current_ws:
+            if g.get("last_settlement_week_start") == now.date().isoformat():
                 continue
 
             ch = get_settlement_channel(guild, g)
-            if not ch:
+            if not ch and not g.get("log_channel_id"):
                 continue
 
-        # 정산 실행(네트워크)
-        async with store.lock:
-            g_live = ensure_guild(store.data, guild.id)
-        await run_weekly_settlement(guild, g_live, ch)
+        # 로그 채널만 있는 서버도 주간 집계는 닫되 로그에 정산 글을 남기지 않는다.
+        await run_weekly_settlement(guild, g, ch)
 
-        # 정산 완료 기록 저장
         async with store.lock:
-            g_save = ensure_guild(store.data, guild.id)
-            g_save["last_settlement_week_start"] = g_save.get("week_start")
+            g["last_settlement_week_start"] = g.get("week_start")
             store.save_now_locked()
+        panels.append((guild, g))
 
-        # 대시보드 갱신
-        async with store.lock:
-            g2 = ensure_guild(store.data, guild.id)
-        await update_dashboard(guild, g2, last_actor=None, force=True)
+    # 오래된 메시지 삭제가 다른 서버의 정산을 지연시키지 않게 한다.
+    for guild, g in panels:
+        await refresh_weekly_panel(guild, g, cutoff)
 
 
 # ------------------------------------------------------------

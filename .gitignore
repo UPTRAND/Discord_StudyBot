@@ -1,13 +1,22 @@
 # Secrets
 .env
+.env.*
+!.env.example
 디코 토큰.txt
 
 # Runtime data
 study_data.json
 study_data.json.tmp
 study_data.json.corrupt.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
 
 # Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.venv/
