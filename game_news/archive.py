@@ -86,6 +86,7 @@ class Archive:
         self.lock = asyncio.Lock()
         self.message_id = None
         self.previous = None
+        self.pending = None
         self.store = NewsStore(None, archive_cache=True)
 
     def channel(self):
@@ -131,8 +132,25 @@ class Archive:
             msg = await self.channel().fetch_message(self.message_id)
             self.check(msg, self.previous)
             self.channel()
+            self.pending = label(raw)
             await msg.edit(**options(raw), attachments=[discord.File(BytesIO(raw), filename=FILE)])
             saved = await self.channel().fetch_message(self.message_id)
             self.check(saved, label(raw))
             require(await saved.attachments[0].read() == raw, FAILED)
             self.previous = label(raw)
+            self.pending = None
+
+    async def reconcile(self):
+        """Resume only after reading a verified version written by this instance."""
+        async with self.lock:
+            msg = await self.channel().fetch_message(self.message_id)
+            self.check(msg, msg.content)
+            require(msg.content in (self.previous, self.pending), FAILED)
+            raw = await msg.attachments[0].read()
+            require(len(raw) == msg.attachments[0].size and label(raw) == msg.content, FAILED)
+            self.previous = msg.content
+            self.pending = None
+            # An interrupted claim must never become a second initial post.
+            with self.store.db:
+                self.store.db.execute("UPDATE deliveries SET state='unknown' WHERE state='sending'")
+        await self.flush()

@@ -40,7 +40,7 @@ def page(row):
             kind = "number"
         elif name == "공유 확인":
             kind = "checkbox"
-        elif name in ("원글", "독자 링크", "대표 이미지", "이미지 출처"):
+        elif name in ("원글", "독자 링크", "대표 이미지", "이미지 출처", "대표 기사"):
             kind = "url"
         else:
             kind = "title" if name == "발행 키" else "rich_text"

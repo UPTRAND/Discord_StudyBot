@@ -66,6 +66,7 @@ def compose(issue: Issue, use_embed: bool) -> Publication:
     if issue.state == "정정":
         header += f"  ·  정정 · 개정 {issue.revision}"
     reader = masked("오늘의 뉴스 전체 보기", issue.reader)
+    article = masked("대표 기사 원문 ↗", issue.article) if issue.article else ""
     # A reader URL that cannot fit in a field can still be preserved as plain text.
     if units(reader) > 1024 or units(issue.headline) > 256:
         use_embed = False
@@ -75,7 +76,8 @@ def compose(issue: Issue, use_embed: bool) -> Publication:
         credit = "사진 제공 · " + masked(provider, source)
     scenes = list(issue.scenes)
     if scenes:
-        scenes[0] = masked(scenes[0], issue.origin) if use_embed else f"{scenes[0]}  <{issue.origin}>"
+        if issue.origin != issue.article:
+            scenes[0] = masked(scenes[0], issue.origin) if use_embed else f"{scenes[0]}  <{issue.origin}>"
     sections = [
         ("함께 볼 소식", list(issue.news)),
         ("🎬 커뮤니티", scenes),
@@ -85,7 +87,10 @@ def compose(issue: Issue, use_embed: bool) -> Publication:
         ("📅 월간", [issue.monthly]),
     ]
     sections = [(name, [s for s in lines if s]) for name, lines in sections]
-    summary = issue.summary
+    summary = issue.overview or issue.summary
+    if issue.overview:
+        # The overview already covers the other headlines. Keep the card short.
+        sections = [(name, lines) for name, lines in sections if name != "함께 볼 소식"]
     if use_embed:
         for _, lines in sections:
             while lines and units("\n".join("• " + s for s in lines)) > 1024:
@@ -93,11 +98,13 @@ def compose(issue: Issue, use_embed: bool) -> Publication:
     while True:
         fields = [(name, "\n".join("• " + s for s in lines)) for name, lines in sections if lines]
         if use_embed:
-            fields.append(("📖 읽기", reader))
+            links = f"{article}　·　{reader}" if article and units(article + reader) <= 1018 else reader
+            fields.append(("📖 읽기", links))
             description = "\n\n".join(filter(None, (summary, credit)))
             size = units(header + issue.headline + description) + sum(units(k + v) for k, v in fields)
             if size <= 1800:
-                embed = discord.Embed(title=issue.headline, description=description or None, colour=0x227968)
+                embed = discord.Embed(title=issue.headline, url=issue.article or issue.reader,
+                                      description=description or None, colour=0x227968)
                 embed.set_author(name=header)
                 if credit:
                     embed.set_image(url=url)
@@ -106,6 +113,8 @@ def compose(issue: Issue, use_embed: bool) -> Publication:
                 return Publication(None, embed)
         else:
             lines = [header, f"**{issue.headline}**"]
+            if issue.article:
+                lines.append(f"대표 기사 원문  <{issue.article}>")
             if summary:
                 lines.append(summary)
             lines.extend(f"\n**{name}**\n{value}" for name, value in fields)

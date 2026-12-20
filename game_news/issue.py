@@ -88,6 +88,8 @@ class Issue:
     weekly: str
     monthly: str
     image: tuple[str, str, str] | None
+    article: str = ""
+    overview: str = ""
 
     @property
     def content(self):
@@ -153,13 +155,21 @@ def render(row: dict, day: date, hosts: frozenset[str], image_hosts=frozenset())
             "커뮤니티와 원글은 한 쌍")
     if community:
         domains.append(check_url(origin))
+    article = row.get("대표 기사") or ""
+    if article:
+        host = check_url(article)
+        require(not any(host == d or host.endswith("." + d)
+                        for d in ("notion.com", "notion.so", "notion.site")),
+                "대표 기사는 외부 원문 주소 필요")
+        domains.append(host)
+    overview = _note(row.get("종합 요약", ""), "종합 요약", 220)
     sample = "시범호" in lead or any(
         ("." + host).endswith((".example.org", ".example.com", ".example.net",
                                ".example", ".test", ".invalid")) for host in domains
     )
     issue = Issue(day, state, revision, row["공유 확인"], reader, sample, lead, summary,
                   tuple(filter(None, (second, third))), tuple(filter(None, (community, scene2, scene3))),
-                  origin, mobile, pc, weekly, monthly, _image(row, image_hosts))
+                  origin, mobile, pc, weekly, monthly, _image(row, image_hosts), article, overview)
     # Even the minimum text fallback must fit before any network request.
     if not pending_link:
         require(issue.content, "메시지 길이 초과")

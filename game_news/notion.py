@@ -16,7 +16,8 @@ SCHEMA = {
     **dict.fromkeys(TEXT_FIELDS, "rich_text"),
 }
 OPTIONAL = {**dict.fromkeys(EXTRAS, "rich_text"), "대표 이미지": "url",
-            "이미지 제공": "rich_text", "이미지 출처": "url"}
+            "이미지 제공": "rich_text", "이미지 출처": "url",
+            "대표 기사": "url", "종합 요약": "rich_text"}
 
 
 def read_property(prop, kind):
@@ -75,6 +76,7 @@ class Inbox:
         self.now = now
         self.lock = asyncio.Lock()
         self.blocked = ""
+        self.recheck_at = None
         self.retry_at = None
         self.failures = 0
         self.columns = list(SCHEMA | OPTIONAL)
@@ -90,7 +92,10 @@ class Inbox:
 
     async def _query(self, payload: dict | None) -> dict:
         if self.blocked:
-            raise Hold(self.blocked)
+            if not self.recheck_at or self.now() < self.recheck_at:
+                raise Hold(self.blocked)
+            self.blocked = ""
+            self.recheck_at = None
         if self.retry_at and self.now() < self.retry_at:
             raise Hold("발송함 재조회 대기")
         try:
@@ -105,9 +110,10 @@ class Inbox:
                                               json=payload, **options))
             async with request as response:
                 self.last_http_status = response.status
-                if response.status in (408, 429) or 500 <= response.status < 600:
+                if response.status in (408, 409, 429) or 500 <= response.status < 600:
                     self._defer(response.headers.get("Retry-After"))
                 if response.status != 200:
+                    self.recheck_at = self.now() + timedelta(minutes=5)
                     self.blocked = "발송함 인증·접근·설정 확인 필요 · 조회 중지"
                     raise Hold(self.blocked)
                 return await response.json()

@@ -65,6 +65,8 @@ class NewsCog(commands.Cog):
         self.archive = None
         self.archive_lock = asyncio.Lock()
         self.checked_startup = False
+        self.retry_archive_at = None
+        self.last_log = None
 
     def protection(self, guild_id, channel_id):
         """Study commands can consult an existing ledger even while publishing is disabled."""
@@ -109,7 +111,9 @@ class NewsCog(commands.Cog):
             if not token or not token.isprintable() or not all(map(valid_host, hosts)):
                 return
             self.session = aiohttp.ClientSession()
-            images = frozenset(h.strip().lower() for h in self.env.get("NEWS_IMAGE_HOSTS", "").split(","))
+            defaults = ("shared.akamai.steamstatic.com,shared.fastly.steamstatic.com,"
+                        "shared.cloudflare.steamstatic.com,cdn.akamai.steamstatic.com,i.ytimg.com")
+            images = frozenset(h.strip().lower() for h in self.env.get("NEWS_IMAGE_HOSTS", defaults).split(","))
             self.inbox = Inbox(self.session, token, source, hosts, self.now,
                                images if all(map(valid_host, images)) else frozenset())
             path = Path(self.env.get("NEWS_STORE", ""))
@@ -142,6 +146,7 @@ class NewsCog(commands.Cog):
             await self.archive.flush()
         except Exception:
             self.problem = archive.FAILED
+            self.retry_archive_at = self.now() + timedelta(minutes=1)
             raise Hold(self.problem) from None
 
     async def open_archive(self, ctx=None):
@@ -182,6 +187,9 @@ class NewsCog(commands.Cog):
         if self.archive_target and not self.service:
             with suppress(Hold):
                 await self.open_archive()
+            if not self.service and self.problem != archive.EMPTY and not self.poll.is_running():
+                self.retry_archive_at = self.now() + timedelta(minutes=1)
+                self.poll.start()
         if self.enabled() and not self.checked_startup and self.env.get("NEWS_STARTUP_CHECK") == "true":
             self.checked_startup = True
             await self.startup_check()
@@ -221,6 +229,18 @@ class NewsCog(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def poll(self):
+        if self.retry_archive_at and self.now() >= self.retry_archive_at and self.bot.is_ready():
+            self.retry_archive_at = self.now() + timedelta(minutes=2)
+            try:
+                if not self.service:
+                    await self.open_archive()
+                elif self.archive and self.problem == archive.FAILED:
+                    await self.archive.reconcile()
+                    self.problem = ""
+                self.retry_archive_at = None
+            except Exception:
+                self._log_status("archive-retry")
+                return
         if not self.live():
             return
         try:
@@ -228,8 +248,31 @@ class NewsCog(commands.Cog):
             if self.archive and self.live():
                 await self.checkpoint()
             self.poll_error = ""
-        except Exception:
+            if time(8, 55) <= self.now().time() < time(9, 31):
+                self._log_status("poll")
+        except Exception as exc:
             self.poll_error = "뉴스 처리 오류 · 발송 보류"
+            with suppress(sqlite3.Error):
+                self._log_status("error-" + type(exc).__name__)
+
+    def _log_status(self, event):
+        # Do not include article text, URLs, credentials or Discord identifiers.
+        now = self.now()
+        parts = []
+        if self.service:
+            store = self.service.store
+            key = key_for(now.date())
+            for sub in store.active(now.date()):
+                record = store.delivery(sub.guild_id, key)
+                row = store.observation(sub.guild_id, key)
+                parts.append((record.state if record else "unsent",
+                              row["summary"] if row else "unchecked"))
+        status = (str(now.date()), event, self.inbox.last_http_status if self.inbox else None,
+                  self.live(), tuple(parts))
+        if self.last_log != status:
+            print(f"[NEWS] {now:%Y-%m-%d %H:%M} KST {event} http={status[2]} "
+                  f"live={self.live()} subscribers={len(parts)} status={parts}", flush=True)
+            self.last_log = status
 
     @poll.before_loop
     async def wait_until_ready(self):
@@ -315,7 +358,15 @@ class NewsCog(commands.Cog):
         for offset in range(7):
             day = today - timedelta(days=offset)
             record = self.service.store.delivery(ctx.guild.id, key_for(day))
-            lines.append(f"{day} · {delivery_result(record)}{visible_link(ctx, record)}")
+            detail = visible_link(ctx, record)
+            if not record and day < today:
+                last = self.service.store.observation(ctx.guild.id, key_for(day))
+                if last:
+                    checked = datetime.fromisoformat(last["checked_at"]).strftime("%H:%M")
+                    detail = f" · {checked} 확인 · {last['summary']}"
+                else:
+                    detail = " · 조회 기록 없음"
+            lines.append(f"{day} · {delivery_result(record)}{detail}")
         return "\n".join(lines)
 
     async def _diagnose(self, guild_id):
@@ -363,7 +414,7 @@ class NewsCog(commands.Cog):
         lines = [
             f"한 판 더 · {day} 점검", f"노션   {connection}",
             "필수 13개 열   " + schema_report(properties, SCHEMA),
-            "선택 8개 열   " + schema_report(properties, OPTIONAL),
+            f"선택 {len(OPTIONAL)}개 열   " + schema_report(properties, OPTIONAL),
             f"오늘 원고   {row} · 중복 {duplicate}",
             f"채널 충돌   {conflict}", f"채널 권한   {permissions}", f"이미지   {image}",
             f"저장소   {storage}", "예약   " + (self._schedule(sub) if store else "미확인"),

@@ -27,6 +27,23 @@ IMAGES = frozenset({"media.hanpan.mock"})
 
 
 class LayoutTests(unittest.TestCase):
+    def test_linked_title_separate_community_overview_and_image(self):
+        row = {**READY_V2, "대표 기사": "https://publisher.mock/games/party",
+               "종합 요약": "방 코드로 합류합니다. " + "모바일과 PC의 순위 변화도 담았습니다. " * 3 + "마지막 문장입니다."}
+        issue = render(flatten(page(row)), DAY, HOSTS, IMAGES)
+        embed = compose(issue, True).embed
+        self.assertEqual(embed.url, row["대표 기사"])
+        self.assertIn(row["종합 요약"], embed.description)
+        self.assertEqual(embed.image.url, row["대표 이미지"])
+        self.assertIn(row["원글"], str(embed.fields))
+        for link in ("대표 기사", "독자 링크"):
+            self.assertIn(row[link], embed.fields[-1].value)
+            self.assertIn(row[link], issue.content)
+        for bad in ("https://app.notion.com/p/private", "http://plain.mock/post",
+                    "https://editor.mock/post?token=hidden"):
+            with self.assertRaises(Hold):
+                render({**row, "대표 기사": bad}, DAY, HOSTS)
+
     def test_offline_document_uses_the_exact_publications(self):
         preview = Path(__file__).parents[1] / "docs/game-news/v2/preview-v2.html"
         html = preview.read_text(encoding="utf-8")
@@ -45,6 +62,7 @@ class LayoutTests(unittest.TestCase):
         issue = render(flatten(page(fields)), DAY, HOSTS, IMAGES)
         embed = compose(issue, True).embed
         self.assertEqual(embed.image.url, fields["대표 이미지"])
+        self.assertEqual(embed.url, fields["독자 링크"])
         self.assertEqual(embed.title, fields["대표 소식"])
         for key in ("대표 요약", "이미지 제공", "이미지 출처"):
             self.assertIn(fields[key], embed.description)
@@ -52,7 +70,8 @@ class LayoutTests(unittest.TestCase):
         for output in (str(embed.to_dict()), issue.content):
             for key in ("소식 2", "소식 3", "커뮤니티", "커뮤니티 2", "커뮤니티 3",
                         "독자 링크", "원글", "주간", "월간"):
-                self.assertEqual(output.count(fields[key]), 1)
+                expected = 2 if key == "독자 링크" and output != issue.content else 1
+                self.assertEqual(output.count(fields[key]), expected)
             for label in ("모바일", "PC", "일간", "주간", "상승", "유지"):
                 self.assertIn(label, output)
 
@@ -184,7 +203,7 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
         self.subscribe()
         changes = self.store.db.total_changes
         check = await self.command("diagnose")
-        for expected in ("필수 13개 열   정상", "선택 8개 열   정상", "중복 없음", "표시 가능", "영속"):
+        for expected in ("필수 13개 열   정상", "선택 10개 열   누락·형식 확인 · 대표 기사, 종합 요약", "중복 없음", "표시 가능", "영속"):
             self.assertIn(expected, check)
         await self.command("preview")
         kwargs = self.ctx.author.send.await_args.kwargs
@@ -542,7 +561,7 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(SAMPLE_V2["대표 요약"], preview)
         self.session.get = lambda *a, **kw: Response({"message": "hidden"}, status=403)
         report = await self.command("diagnose")
-        for field in ("필수 13개 열   미확인", "선택 8개 열   미확인", "중복 미확인"):
+        for field in ("필수 13개 열   미확인", "선택 10개 열   미확인", "중복 미확인"):
             self.assertIn(field, report)
         self.assertNotIn("hidden", report)
         self.assertNotIn(self.env["NEWS_NOTION_TOKEN"], report)

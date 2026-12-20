@@ -153,10 +153,13 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.inbox.read(DAY)).revision, 1)
         self.assertEqual(self.inbox.failures, 0)
 
-    async def test_auth_failure_is_sticky_and_redacted(self):
+    async def test_auth_failure_pauses_then_rechecks_without_restart(self):
         self.session.queue = [Response({"message": "hidden"}, 403)]
         for _ in range(2):
             with self.assertRaisesRegex(Hold, "조회 중지") as failure:
                 await self.inbox.read(DAY)
             self.assertNotIn("hidden", str(failure.exception))
         self.assertEqual(len(self.session.calls), 1)
+        self.now += timedelta(minutes=5)
+        self.assertEqual((await self.inbox.read(DAY)).key, KEY)
+        self.assertFalse(self.inbox.blocked)

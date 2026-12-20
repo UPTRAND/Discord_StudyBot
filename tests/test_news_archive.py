@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 from game_news.archive import FILE
+from game_news.issue import key_for
 from game_news.cog import NewsCog
 from tests.news_fakes import Bot, DAY, KEY, READY, READY_V2, Session, at, context
 
@@ -96,6 +97,41 @@ class ArchiveTests(unittest.IsolatedAsyncioTestCase):
         reboot = await self.load()
         self.assertFalse(reboot.service.store.active(DAY))
 
+    async def test_daily_delivery_with_and_without_restart_and_archive_timeout(self):
+        cog = await self.activate()
+        send = self.public.send.side_effect
+        async def dated_send(**kwargs):
+            message = await send(**kwargs)
+            message.created_at = self.now
+            return message
+        self.public.send.side_effect = dated_send
+        self.public.permissions_for.return_value.embed_links = True
+        for n in range(4):
+            self.now = at(9, 0, n)
+            if n == 2:
+                cog = await self.load()
+            day = self.now.date()
+            self.session.row = {**READY_V2, "기준일": str(day), "발행 키": key_for(day),
+                                "대표 기사": f"https://articles.mock/news/{n}", "종합 요약": "하루의 요약"}
+            if n == 0:
+                edit = self.room.messages[0].edit
+                normal = edit.side_effect
+                async def timeout_after_save(**kwargs):
+                    await normal(**kwargs)
+                    if self.public.send.await_count:
+                        raise TimeoutError()
+                edit.side_effect = timeout_after_save
+            await cog.poll()
+            if n == 0:
+                self.assertFalse(cog.live())
+                edit.side_effect = normal
+            self.now = at(9, 2, n)
+            await cog.poll()
+            self.assertTrue(cog.live())
+            self.assertEqual(self.public.send.await_count, n + 1)
+            self.assertEqual(cog.service.store.delivery(1, key_for(day)).state, "sent")
+            self.assertEqual(self.public.messages[-1].embeds[0].url, self.session.row["대표 기사"])
+
     async def test_public_channel_invalid_invocation_and_other_server_refused(self):
         cog = await self.load()
         await cog._command(context(self.public), "archive", "확인")
@@ -172,6 +208,9 @@ class ArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.now = at(9)
         await stale.poll()
         self.assertFalse(stale.live())
+        self.now = at(9, 3)
+        await stale.poll()
+        self.assertFalse(stale.live())
         self.public.send.assert_not_awaited()
 
     async def test_startup_read_only_once_no_private_content_and_no_study_lockout(self):
@@ -181,7 +220,7 @@ class ArchiveTests(unittest.IsolatedAsyncioTestCase):
             cog = await self.load()
             await cog.on_ready()
         logged.assert_called_once_with(
-            "[NEWS] notion=connected required=True optional=True issue=held ledger=waiting", flush=True)
+            "[NEWS] notion=connected required=True optional=False issue=held ledger=waiting", flush=True)
         self.assertEqual(len(self.session.calls), 2)
         self.assertEqual(cog.protection(1, 11), (False, set()))
         self.assertEqual(cog.protection(1, 12), (True, set()))
